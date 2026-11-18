@@ -229,6 +229,11 @@ SmolVLA bundle; all 7 were verifier assumptions, not bundle defects.
 | `fx/` | `model.pt2`, `graph.txt`, `graph_signature.txt`, `graph_inspection.json`, `buffer_inventory.json`, `fixtures.safetensors`, `parity.json`, `policy.json` (copy with graph-derived pack plan), `fx_manifest.json`, `verification.json`, `fresh_process_verification.json` |
 | bundle root | `verify_bundle.json`, `bundle_manifest.json`; optionally `quality.json`, `ppl_w16x512.json`, `loop_manifest.json` |
 
+`export_module(build, calib_cases, capture_cases, algo=recipe, out_dir=path)` in
+`src/scripts/tile_flow/export_module.py` writes `export/`, `fx/` and `verify_bundle.json` under a fresh `out_dir` from
+positional tensor tuples and returns the verifier's report; `tests/test_export_module.py` reuses two distinct cases for
+calibration and capture.
+
 ### Quality measurement (optional)
 
 ```bash
