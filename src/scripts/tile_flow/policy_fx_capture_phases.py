@@ -250,6 +250,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--non-strict", action="store_true")
+    ap.add_argument("--chip-bf16", action="store_true")
     ap.add_argument("--dry", action="store_true", help="run the cases eagerly, no capture")
     a = ap.parse_args(argv)
     export_dir, out = Path(a.export_dir), Path(a.out)
@@ -275,6 +276,7 @@ def main(argv=None):
     import dataclasses
     report = fx_export.capture_fx(
         boundary, cases, out / "fx", policy=policy_json, strict=not a.non_strict, native_fp8="uint8",
+        chip_bf16=a.chip_bf16,
         provenance={"export_dir": str(export_dir.resolve()),
                     "export_manifest_sha256": quant_export.sha256_file(export_dir / "manifest.json"),
                     "export_provenance": manifest.get("provenance", {}), "export_recipe": manifest.get("recipe", {}),

@@ -1834,14 +1834,157 @@ def _attention_calls(stats, plan_attention):
     return {k: calls[k] for k in sorted(keys) if calls.get(k, 0)}, unused
 
 
+def _chip_bf16_capture(program):
+    """Lower eligible native capture sites to BF16 while preserving the graph's external ABI."""
+    aten = torch.ops.aten
+    bf16, f32 = torch.bfloat16, torch.float32
+    graph = program.graph
+    cast = {aten.to.dtype, aten._to_copy.default}
+    metadata = aten._assert_tensor_metadata.default
+    selected = {}
+
+    def emit(template, op, *args, **kwargs):
+        node = graph.call_function(op, args, kwargs)
+        node.meta.update(template.meta)
+        arg_values = torch.fx.map_arg(args, lambda arg: arg.meta["val"])
+        kwarg_values = torch.fx.map_arg(kwargs, lambda arg: arg.meta["val"])
+        node.meta["val"] = op(*arg_values, **kwarg_values)
+        return node
+
+    def narrow(template, x):
+        if x.target in cast and _dtype(x.args[0]) == bf16:
+            return x.args[0]
+        return x if _dtype(x) == bf16 else emit(template, aten.to.dtype, x, bf16)
+
+    def readers(node):
+        return [user for user in node.users if user.target != metadata]
+
+    def erase_unused(nodes):
+        for node in nodes:
+            if not readers(node):
+                for user in list(node.users):
+                    graph.erase_node(user)
+                graph.erase_node(node)
+
+    def replace(old, new, family):
+        selected[new.name] = family
+        output = new if _dtype(old) == _dtype(new) else emit(old, aten.to.dtype, new, _dtype(old))
+        old.replace_all_uses_with(output)
+        graph.erase_node(old)
+
+    def rms(node):
+        add, = node.args
+        muls = readers(node)
+        if (add.target not in (aten.add.Tensor, aten.add.Scalar) or len(add.args) != 2
+                or len(muls) != 1):
+            return
+        mean, eps = add.args
+        mul, = muls
+        if (type(eps) not in (int, float) or add.kwargs or not isinstance(mean, torch.fx.Node)
+                or mean.target != aten.mean.dim
+                or list(mean.args[1:]) != [[-1], True] or mean.kwargs):
+            return
+        square = mean.args[0]
+        if square.target != aten.pow.Tensor_Scalar or square.args[1] != 2:
+            return
+        x = square.args[0]
+        if mul.target != aten.mul.Tensor or mul.args != (x, node):
+            return
+        outs = readers(mul)
+        if len(outs) != 1 or outs[0].target not in cast:
+            return
+        boundary, = outs
+        affines = readers(boundary)
+        if len(affines) != 1 or affines[0].target != aten.mul.Tensor:
+            return
+        affine, = affines
+        weights = [arg for arg in affine.args if arg is not boundary]
+        if len(weights) != 1 or affine.kwargs:
+            return
+        weight, = weights
+        width = x.meta["val"].shape[-1]
+        if (_dtype(weight) != bf16 or tuple(weight.meta["val"].shape) != (width,)
+                or type(width) is not int or not 0 < width <= 2048):
+            return
+        with graph.inserting_before(affine):
+            fused = emit(node, aten.rms_norm.default, narrow(node, x), [width], weight, eps)
+            replace(affine, fused, "rms_norm")
+        erase_unused((boundary, mul, node, add, mean, square))
+
+    def scoped(node, class_name):
+        return any(str(cls).rstrip("'>").split(".")[-1] == class_name
+                   for _, cls in node.meta.get("nn_module_stack", {}).values())
+
+    def bounded_trig(node, x, upper, step=None):
+        domain = step if step is not None else x
+        valid = emit(node, aten.__and__.Tensor,
+                     emit(node, aten.ge.Scalar, domain, 0), emit(node, aten.le.Scalar, domain, upper))
+        safe = emit(node, aten.clamp.default, x, 0, upper)
+        bf = emit(node, node.target, narrow(node, safe))
+        selected[bf.name] = str(node.target)
+        old = emit(node, node.target, x)
+        wide = emit(node, aten.to.dtype, bf, f32)
+        replace(node, emit(node, aten.where.self, valid, wide, old), "trig_range")
+
+    with program.graph_module._set_replace_hook(program.graph_signature.get_replace_hook()):
+        for node in list(graph.nodes):
+            if node.op != "call_function" or not node.args:
+                continue
+            op, x = node.target, node.args[0]
+            if op == aten.rsqrt.default:
+                rms(node)
+                continue
+            if op == aten.layer_norm.default and _dtype(node) == bf16:
+                if node.users:
+                    selected[node.name] = "layer_norm"
+                continue
+            if _dtype(x) != f32 or _dtype(node) != f32:
+                continue
+            with graph.inserting_before(node):
+                if op in _SOFTMAX and len(x.meta["val"].shape) >= 3:
+                    axis = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+                    if (type(axis) is int and 0 < x.meta["val"].shape[axis] <= 1024
+                            and all(user.target in cast and _dtype(user) == bf16 for user in readers(node))
+                            and readers(node)):
+                        replace(node, emit(node, aten.softmax.int, narrow(node, x), axis), "softmax")
+                elif op == aten.exp2.default and scoped(node, "QuantEmbedding"):
+                    table, = [arg for arg in x.args[0].args if isinstance(arg, torch.fx.Node)
+                              and _dtype(arg) == torch.int32]
+                    spec = next(spec for spec in program.graph_signature.input_specs if spec.arg.name == table.name)
+                    exponents = program.state_dict.get(spec.target, program.constants.get(spec.target))
+                    if exponents is None or not bool(((exponents >= -126) & (exponents <= 127)).all()):
+                        raise FXVerificationError("embedding exponents must remain exact BF16 powers of two")
+                    replace(node, emit(node, op, narrow(node, x)), "embedding_exp2")
+                elif op == aten.exp.default and scoped(node, "SinusoidalPosEmb"):
+                    replace(node, emit(node, op, narrow(node, x)), "timestep_exp")
+                elif op in (aten.sin.default, aten.cos.default):
+                    if scoped(node, "LlamaRotaryEmbedding"):
+                        bounded_trig(node, x, 63)
+                    elif scoped(node, "SinusoidalPosEmb") and x.target == aten.mul.Tensor:
+                        step = next((arg for arg in x.args if _dtype(arg) == torch.int64), None)
+                        if step is not None:
+                            bounded_trig(node, x, 99, step)
+                elif (op == aten.silu.default and x.target == aten.add.Tensor
+                      and any(str(arg.target) == "atlas.qlinear.default" for arg in x.args
+                              if isinstance(arg, torch.fx.Node))
+                      and all(str(user.target) == "atlas.quantize_act.default" for user in readers(node))
+                      and readers(node)):
+                    replace(node, emit(node, op, narrow(node, x)), "action_time_silu")
+    graph.lint()
+    program.graph_module.recompile()
+    program.validate()
+    return selected
+
+
 def capture_fx(module, cases, directory, *, policy, provenance=None, strict=True, fresh_process=True,
-               native_fp8=None):
+               native_fp8=None, chip_bf16=False):
     """Capture fixed-shape reference replay, save, reload and fail closed on mismatch.
 
     native_fp8: None keeps the decode-based graph. "uint8" or "float8_e4m3fn" captures each candidate
     Linear (native_candidates) as atlas.quantize_act + atlas.qlinear with its code buffer held in that
     dtype (the same bytes); the decode-based graph is also captured in memory and must give
-    byte-identical outputs. Conv2d, attention and other sites stay decode-based and are listed."""
+    byte-identical outputs before applying the optional chip_bf16 export precision.
+    chip_bf16 requires native FP8 and records the BF16 site selection in the FX manifest."""
     from exporter.quant_export import save_file
 
     directory = Path(directory)
@@ -1852,6 +1995,8 @@ def capture_fx(module, cases, directory, *, policy, provenance=None, strict=True
               "provenance": provenance or {}, "native_fp8_mlir_verified": False,
               "hardware_compatibility_verified": False, "fresh_process_requested": fresh_process}
     try:
+        if chip_bf16 and not native_fp8:
+            raise FXVerificationError("chip BF16 capture requires native FP8")
         if len(cases) < 2 or any(not isinstance(case, tuple) or not all(
                 isinstance(value, torch.Tensor) for value in case) for case in cases):
             raise FXVerificationError("provide at least two positional tensor-input cases")
@@ -1972,13 +2117,25 @@ def capture_fx(module, cases, directory, *, policy, provenance=None, strict=True
             if native_fp8:
                 for args, (outputs, spec) in zip(cases, expected):
                     _compare(program.module()(*args), _leaves(baseline.module()(*args))[0], spec)
-                native_info["outputs_identical_to_decode_graph"] = True
+                parity_key = ("outputs_identical_to_decode_graph_before_chip_bf16"
+                              if chip_bf16 else "outputs_identical_to_decode_graph")
+                native_info[parity_key] = True
                 native_info["node_counts_by_kind"] = _scope_counts(baseline, program, plan)
                 native_info["decode_graph_nodes"] = len(baseline.graph.nodes)
                 native_info["native_graph_nodes"] = len(program.graph.nodes)
                 report["native_fp8_detail"] = native_info
             for args, (outputs, spec) in zip(cases, expected):
                 _compare(program.module()(*args), outputs, spec)
+            if chip_bf16:
+                report["chip_bf16"] = _chip_bf16_capture(program)
+                report["capture_mode"] = "native FP8 with chip BF16 math boundaries"
+                replay = program.module()
+                for args, case in zip(cases, parity["cases"], strict=True):
+                    outputs, spec = _leaves(replay(*args))
+                    if spec != case["output_spec"]:
+                        raise FXVerificationError("chip BF16 capture changed the output structure")
+                    fixtures.update({name: value.detach().cpu().clone().contiguous()
+                                     for name, value in zip(case["outputs"], outputs, strict=True)})
             save_file(fixtures, str(directory / "fixtures.safetensors"))
             _json(directory / "parity.json", parity)
             _json(directory / "buffer_inventory.json", before)
@@ -1991,6 +2148,7 @@ def capture_fx(module, cases, directory, *, policy, provenance=None, strict=True
               "torch": torch.__version__, "device": str(cases[0][0].device),
               "provenance": provenance or {},
               **({"native_fp8": native_info} if native_info else {}),
+              **({"chip_bf16": report["chip_bf16"]} if chip_bf16 else {}),
               "files": {name: _file_record(directory / name) for name in BUNDLE_FILES}})
         report["same_process_reload"] = verify_saved(directory, str(cases[0][0].device))
         if fresh_process:
@@ -3074,6 +3232,8 @@ def main(argv=None):
                         help="dtype of the held weight-code buffers with --native-fp8. uint8 (default) keeps the "
                              "export bytes; float8_e4m3fn is a bitcast of the same bytes, refused when a layer "
                              "holds a code on which torch and ref_numerics decode differently")
+    parser.add_argument("--chip-bf16", action="store_true",
+                        help="export eligible BF16 math boundaries in a native-FP8 capture")
     parser.add_argument("--boundary", choices=("causal_lm", "causal_lm_layer", "causal_lm_prefill", "causal_lm_decode_step",
                                                "causal_lm_decode_layer", "smolvla_flow_loss", "smolvla_text_layers",
                                                "smolvla_prefix", "smolvla_denoise_step", "dronet"),
@@ -3230,6 +3390,7 @@ def main(argv=None):
         report = capture_fx(boundary, cases, args.out_dir, policy=policy,
                             strict=not args.non_strict,
                             native_fp8=args.native_storage if args.native_fp8 else None,
+                            chip_bf16=args.chip_bf16,
                             provenance={"export_dir": str(Path(args.export_dir).resolve()),
                                         "export_manifest_sha256": quant_export.sha256_file(
                                             Path(args.export_dir) / "manifest.json"),
