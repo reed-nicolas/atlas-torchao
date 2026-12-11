@@ -1708,6 +1708,66 @@ def inspect_graph(program, module, policy, plan=None, storage="uint8", unused=()
     return report
 
 
+def _chip_reference(program, selected):
+    """Evaluate selected sites with the chip profile and preserve the surrounding FX ABI."""
+    from chip.chip_coverage import ChipRouter, Coverage, _layer_norm, _rms_norm, _silu, _softmax
+    from chip.chip_numerics import VaddPolicy
+
+    aten = torch.ops.aten
+    router = ChipRouter(Coverage("fx_verify"), mxu_impl="torch", vadd=VaddPolicy("trunc"))
+    targets = {
+        "softmax": aten.softmax.int,
+        "layer_norm": aten.layer_norm.default,
+        "rms_norm": aten.rms_norm.default,
+        "embedding_exp2": aten.exp2.default,
+        "timestep_exp": aten.exp.default,
+        "aten.sin.default": aten.sin.default,
+        "aten.cos.default": aten.cos.default,
+        "action_time_silu": aten.silu.default,
+        "trig_range": aten.where.self,
+    }
+    unary = {
+        "embedding_exp2": router.vpu.exp2,
+        "timestep_exp": router.vpu.exp,
+        "aten.sin.default": router.vpu.sin,
+        "aten.cos.default": router.vpu.cos,
+    }
+    module = program.module()
+    nodes = {node.name: node for node in module.graph.nodes}
+    for name, family in selected.items():
+        node = nodes.get(name)
+        if (node is None or node.op != "call_function" or family not in targets
+                or node.target != targets[family]):
+            raise FXVerificationError(f"unrecognized chip reference site: {name} ({family})")
+
+    class ChipReference(torch.fx.Interpreter):
+        def run_node(self, node):
+            family = selected.get(node.name)
+            if family is None or family == "trig_range":
+                return super().run_node(node)
+            args, kwargs = self.fetch_args_kwargs_from_env(node)
+            x = args[0]
+            if x.dtype != torch.bfloat16:
+                raise FXVerificationError(f"{node.name}: expected a BF16 chip operand")
+            if family == "softmax":
+                return _softmax(router, node.target, family, args, kwargs)
+            if family == "layer_norm":
+                return _layer_norm(router, node.target, family, _norm_reference_args(args, kwargs), {})[0]
+            if family == "rms_norm":
+                return _rms_norm(router, node.target, family, args, kwargs)[0]
+            if family == "action_time_silu":
+                return _silu(router, node.target, "silu", args, kwargs)
+            return unary[family](x.float().contiguous()).to(x.dtype)
+
+    return ChipReference(module).run
+
+
+def _norm_reference_args(args, kwargs):
+    options = dict(zip(("input", "normalized_shape", "weight", "bias", "eps"), args)) | kwargs
+    return (options["input"], options["normalized_shape"], options.get("weight"), options.get("bias"),
+            options.get("eps", 1e-5))
+
+
 def verify_saved(directory, device="cpu"):
     """Replay a .pt2 using only PyTorch and recorded fixtures, without model classes."""
     from safetensors.torch import load_file
@@ -1774,7 +1834,10 @@ def verify_saved(directory, device="cpu"):
         name = row["module"] + ".weight" if row["module"] else "weight"
         if name in program.state_dict and not program.state_dict[name].is_meta:
             raise FXVerificationError("saved float placeholder unexpectedly materialized")
-    replay = program.module()
+    selected = manifest.get("chip_bf16")
+    if selected is not None and record.get("output_reference") != "chip_bf16":
+        raise FXVerificationError("chip BF16 capture requires chip-reference fixtures")
+    replay = _chip_reference(program, selected) if selected is not None else program.module()
     with torch.no_grad():
         for case in cases:
             args = tuple(fixtures[name] for name in case["inputs"])
@@ -2117,9 +2180,7 @@ def capture_fx(module, cases, directory, *, policy, provenance=None, strict=True
             if native_fp8:
                 for args, (outputs, spec) in zip(cases, expected):
                     _compare(program.module()(*args), _leaves(baseline.module()(*args))[0], spec)
-                parity_key = ("outputs_identical_to_decode_graph_before_chip_bf16"
-                              if chip_bf16 else "outputs_identical_to_decode_graph")
-                native_info[parity_key] = True
+                native_info["outputs_identical_to_decode_graph"] = True
                 native_info["node_counts_by_kind"] = _scope_counts(baseline, program, plan)
                 native_info["decode_graph_nodes"] = len(baseline.graph.nodes)
                 native_info["native_graph_nodes"] = len(program.graph.nodes)
@@ -2129,7 +2190,8 @@ def capture_fx(module, cases, directory, *, policy, provenance=None, strict=True
             if chip_bf16:
                 report["chip_bf16"] = _chip_bf16_capture(program)
                 report["capture_mode"] = "native FP8 with chip BF16 math boundaries"
-                replay = program.module()
+                parity["output_reference"] = "chip_bf16"
+                replay = _chip_reference(program, report["chip_bf16"])
                 for args, case in zip(cases, parity["cases"], strict=True):
                     outputs, spec = _leaves(replay(*args))
                     if spec != case["output_spec"]:

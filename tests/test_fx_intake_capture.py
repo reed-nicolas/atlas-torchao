@@ -73,6 +73,42 @@ def _quantize_act_input_targets(program):
             if n.op == "call_function" and n.target == torch.ops.atlas.quantize_act.default]
 
 
+def test_chip_capture_uses_reference_outputs_and_keeps_native_parity_key(tmp_path):
+    from safetensors.torch import load_file, save_file
+
+    class SoftmaxLinear(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = torch.nn.Linear(32, 32, dtype=torch.bfloat16)
+
+        def forward(self, x):
+            scores = x.softmax(-1).to(torch.bfloat16)
+            return self.fc(scores), scores
+
+    torch.manual_seed(29)
+    module = SoftmaxLinear().eval()
+    policy = _quantized(module, "granularity:w=channel,a=token,rule=nc")
+    x = torch.randn(1, 2, 32)
+    directory = tmp_path / "fx"
+    result = fx_export.capture_fx(module, [(x,), (x * 2,)], directory, policy=policy,
+                                  fresh_process=False, native_fp8="uint8", chip_bf16=True)
+    assert list(result["chip_bf16"].values()) == ["softmax"]
+    manifest_path = directory / "fx_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    assert manifest["native_fp8"]["outputs_identical_to_decode_graph"] is True
+    assert fx_export.verify_saved(directory)["status"] == "passed"
+
+    fixtures_path = directory / "fixtures.safetensors"
+    fixtures = load_file(fixtures_path)
+    program = torch.export.load(directory / "model.pt2").module()
+    fixtures["case_0.output_1"] = program(x)[1].detach().contiguous()
+    save_file(fixtures, fixtures_path)
+    manifest["files"][fixtures_path.name] = fx_export._file_record(fixtures_path)
+    fx_export._json(manifest_path, manifest)
+    with pytest.raises(fx_export.FXVerificationError, match="output tensors are not byte-identical"):
+        fx_export.verify_saved(directory)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_native_linear_has_no_identity_cast(tmp_path, dtype):
     """Input already in the weight dtype (f32 like SmolVLA's action-time MLP, or BF16): quantize_act reads the
