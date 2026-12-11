@@ -73,7 +73,7 @@ def _quantize_act_input_targets(program):
             if n.op == "call_function" and n.target == torch.ops.atlas.quantize_act.default]
 
 
-def test_chip_capture_uses_reference_outputs_and_keeps_native_parity_key(tmp_path):
+def test_chip_capture_uses_reference_outputs_and_keeps_native_parity_key(tmp_path, monkeypatch):
     from safetensors.torch import load_file, save_file
 
     class SoftmaxLinear(torch.nn.Module):
@@ -88,11 +88,25 @@ def test_chip_capture_uses_reference_outputs_and_keeps_native_parity_key(tmp_pat
     torch.manual_seed(29)
     module = SoftmaxLinear().eval()
     policy = _quantized(module, "granularity:w=channel,a=token,rule=nc")
+    policy["profile"] = "chip"
     x = torch.randn(1, 2, 32)
     directory = tmp_path / "fx"
+
+    inspect = fx_export.inspect_graph
+
+    def inspect_rewritten(program, *args, **kwargs):
+        softmax, = (node for node in program.graph.nodes if node.target == torch.ops.aten.softmax.int)
+        assert fx_export._dtype(softmax.args[0]) == fx_export._dtype(softmax) == torch.bfloat16
+        return inspect(program, *args, **kwargs)
+
+    monkeypatch.setattr(fx_export, "inspect_graph", inspect_rewritten)
     result = fx_export.capture_fx(module, [(x,), (x * 2,)], directory, policy=policy,
-                                  fresh_process=False, native_fp8="uint8", chip_bf16=True)
-    assert list(result["chip_bf16"].values()) == ["softmax"]
+                                  fresh_process=False, native_fp8="uint8")
+    selection = result["chip_bf16"]
+    assert list(selection["rewritten_arithmetic"].values()) == ["softmax"]
+    assert selection["existing_bf16"] == selection["range_guards"] == {}
+    inspection = json.loads((directory / "graph_inspection.json").read_text())
+    assert inspection["chip_bf16"] == selection
     manifest_path = directory / "fx_manifest.json"
     manifest = json.loads(manifest_path.read_text())
     assert manifest["native_fp8"]["outputs_identical_to_decode_graph"] is True

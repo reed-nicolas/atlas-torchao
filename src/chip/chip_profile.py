@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import atexit
 import functools
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -40,6 +41,40 @@ ENTRY_POINTS = ("forward", "predict_action_chunk", "select_action", "_generate_a
                 "sample_actions", "conditional_sample")
 _ALL: list = []
 _RUNNING: list = []      # routers whose session is open (innermost last)
+
+
+@dataclass(frozen=True)
+class FXBF16Target:
+    softmax_width: int
+    layer_norm_width: int
+    rms_norm_width: int
+    repeated_angle_max: int
+    step_angle_max: int
+    exp_min: float
+    exp2_min: int
+    exp2_max: int
+
+
+# Staged row widths and qualified input domains for the FX precision proposal.
+ATLAS_FX_BF16 = FXBF16Target(softmax_width=1024, layer_norm_width=1024, rms_norm_width=2048,
+                            repeated_angle_max=63, step_angle_max=99, exp_min=-128.0,
+                            exp2_min=-126, exp2_max=127)
+
+
+def fx_bf16_target(policy):
+    from quant_modes import PROFILES
+
+    profile = PROFILES.get(policy.get("profile"))
+    if profile is not None and profile.base == "chip":
+        return ATLAS_FX_BF16
+    # Existing exports use ref_conv for capture parity and record their Atlas target under runtime.
+    runtime = policy.get("runtime", {})
+    bf16_requirement = ("every op outside the listed sites runs in BF16 on the VPU / scalar core or the host "
+                        "(src/chip/op_unit_map.py, chip_coverage)")
+    if (runtime.get("chip_options", {}).get("chip_mxu") == "model"
+            and bf16_requirement in runtime.get("requirements", ())):
+        return ATLAS_FX_BF16
+    return None
 
 
 def count_algo_cast(n: int, dynamic: bool) -> None:
