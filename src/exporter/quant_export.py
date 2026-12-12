@@ -653,10 +653,9 @@ def build_policy(model, mode, report, algo, options, skip, bf16_opt_out, opt_out
         "sites": dict(sorted(sites.items())),
         "runtime": {
             "chip_options": chip_opts,
+            "non_site_ops": non_site_ops(),
             "requirements": [
                 "RoPE / timestep sin-cos tables are host constants (--chip-rope host, the default chip step)",
-                "every op outside the listed sites runs in BF16 on the VPU / scalar core or the host "
-                "(src/chip/op_unit_map.py, chip_coverage)",
             ] + (["dynamic activation scales need a run-time amax (pending rulings Q2 / H2)"]
                  if any(_is_dynamic(s) for s in sites.values()) else []) + ([f"chip vadd {chip_opts['chip_vadd']} on {chip_opts.get('chip_vadd_sites', 'residual')} sites "
                   "(recipe chip default; NEW, off-ladder)"] if chip_opts.get("chip_vadd") else []),
@@ -681,6 +680,26 @@ def build_policy(model, mode, report, algo, options, skip, bf16_opt_out, opt_out
     # The producer class needs the FX graph (capture_fx fills it into fx/policy.json); here it is 'unknown' except attention p.
     pack_plan.attach(policy, pack_plan.build_plan(policy))
     return policy
+
+
+# Ops outside the listed sites run in BF16 with the chip profile's VPU sequences (src/chip/op_unit_map.py,
+# chip_coverage). Machine-readable so a compiler can check it instead of parsing a sentence.
+NON_SITE_FAMILIES = {
+    "softmax": ("_softmax", "_safe_softmax"),
+    "layer_norm": ("native_layer_norm",),
+    "rms_norm": ("_fused_rms_norm",),
+    "score_scale": ("mul", "div"),
+}
+
+
+def non_site_ops():
+    import chip.op_unit_map as op_unit_map
+
+    return {
+        "dtype": "bfloat16", "numerics": "chip_profile", "units": ["vpu", "scalar", "host"],
+        "source": "src/chip/op_unit_map.py, src/chip/chip_coverage.py",
+        "families": {f: {op: op_unit_map.ATEN[op].instrs for op in ops} for f, ops in NON_SITE_FAMILIES.items()},
+    }
 
 
 # ---------------------------------------------------------------------------------------------
